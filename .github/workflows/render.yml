@@ -1,0 +1,155 @@
+name: Render video thang ban Sang tao
+
+on:
+  workflow_dispatch:
+    inputs:
+      chunk_frames:
+        description: "Số khung mỗi máy (tự tăng nếu vượt 20 máy)"
+        default: "175"
+        required: true
+      max_mb:
+        description: "Dung lượng tối đa của file cuối (MB)"
+        default: "80"
+        required: true
+
+permissions:
+  contents: read
+  actions: write
+
+env:
+  LIBGL_ALWAYS_SOFTWARE: "1"
+  EGL_PLATFORM: surfaceless
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  plan:
+    name: Chia doan + kiem tra canh
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      matrix: ${{ steps.chia.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Giải nén
+        run: |
+          test -f project.zip || { echo "::error::Không thấy project.zip ở thư mục gốc của repo"; exit 1; }
+          unzip -q -o project.zip -d "$GITHUB_WORKSPACE"
+          for f in render.py mix.py merge.py fetch_assets.py requirements.txt assets/voice.mp3 assets/captions.json assets/ech.png assets/ban.png film/scenes.py engine/gl.py; do
+            test -s "project/$f" || { echo "::error::project.zip thiếu $f"; exit 1; }
+          done
+      - name: Cài thư viện
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libegl1 libegl-mesa0 libgl1 libglx-mesa0 libgl1-mesa-dri libgbm1
+          python3 -m pip install -q -r project/requirements.txt
+      - name: Tải Minecraft 26.3
+        run: python3 project/fetch_assets.py jar mc
+      - name: Vẽ thử mỗi cảnh một khung
+        run: python3 project/render.py --jar mc/client.jar --check
+      - name: Chia đoạn
+        id: chia
+        env:
+          CHUNK: ${{ inputs.chunk_frames }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, math, os, subprocess
+          n = int(subprocess.check_output(["python3", "project/render.py", "--info"]))
+          c = max(20, int(os.environ["CHUNK"] or 100), math.ceil(n / 20))
+          parts = [{"start": a, "end": min(n, a + c)} for a in range(0, n, c)]
+          assert len(parts) <= 20 and parts[-1]["end"] == n
+          print("matrix=" + json.dumps({"include": parts}))
+          PY
+          cat "$GITHUB_OUTPUT"
+
+  render:
+    name: Khung ${{ matrix.start }}-${{ matrix.end }}
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      A: ${{ matrix.start }}
+      B: ${{ matrix.end }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Giải nén + cài thư viện
+        run: |
+          unzip -q -o project.zip -d "$GITHUB_WORKSPACE"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libegl1 libegl-mesa0 libgl1 libglx-mesa0 libgl1-mesa-dri libgbm1
+          python3 -m pip install -q -r project/requirements.txt
+      - name: Tải Minecraft 26.3
+        run: python3 project/fetch_assets.py jar mc
+      - name: Vẽ đoạn khung
+        run: |
+          mkdir -p parts
+          python3 project/render.py --jar mc/client.jar --start "$A" --end "$B" --out "parts/part_${A}_${B}.mp4" --size 1080x1920
+      - name: Đếm khung
+        run: |
+          got=$(ffprobe -v error -select_streams v:0 -count_packets -show_entries stream=nb_read_packets -of csv=p=0 "parts/part_${A}_${B}.mp4" | tr -dc '0-9')
+          need=$((B - A))
+          echo "Có $got khung, cần $need"
+          test "$got" = "$need" || { echo "::error::Đoạn $A-$B có $got khung, cần $need"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.start }}
+          path: parts/part_${{ matrix.start }}_${{ matrix.end }}.mp4
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  merge:
+    name: Ghep + gan tieng
+    needs: render
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          path: parts
+      - name: Giải nén + cài thư viện
+        run: |
+          unzip -q -o project.zip -d "$GITHUB_WORKSPACE"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python3 -m pip install -q -r project/requirements.txt
+      - name: Tải tiếng Minecraft
+        run: |
+          mkdir -p snd
+          python3 project/fetch_assets.py sounds snd || echo "::warning::Không tải được tiếng game, video chỉ có giọng đọc"
+      - name: Trộn tiếng
+        run: python3 project/mix.py snd mix.wav
+      - name: Ghép hình + tiếng
+        env:
+          MAX_MB: ${{ inputs.max_mb }}
+        run: |
+          mkdir -p final
+          python3 project/merge.py parts mix.wav "final/thang-ban-dung-sang-tao.mp4" "${MAX_MB:-80}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: video-hoan-chinh
+          path: final/*.mp4
+          if-no-files-found: warn
+          compression-level: 0
+      - name: Dọn các đoạn tạm
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[] | select(.name | startswith("part-")) | .id' \
+            | while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" || true; done
